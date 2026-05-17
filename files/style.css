@@ -208,6 +208,15 @@ body {
 .tx-card:active { cursor: grabbing; }
 .tx-card.dragging { opacity: 0.35; }
 .tx-card.has-category { border-left: 3px solid var(--cat-color); }
+@keyframes tx-pulse {
+  0%   { box-shadow: 0 0 0 0 rgba(99, 179, 237, 0.5); }
+  70%  { box-shadow: 0 0 0 8px rgba(99, 179, 237, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(99, 179, 237, 0); }
+}
+.tx-card.is-new {
+  border-left: 3px solid #63b3ed;
+  animation: tx-pulse 1.8s ease-out infinite;
+}
 .drag-handle { color: var(--text-hint); font-size: 16px; flex-shrink: 0; }
 .tx-info { flex: 1; min-width: 0; }
 .tx-name { font-size: 13px; font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

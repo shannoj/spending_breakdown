@@ -1,0 +1,15 @@
+{
+  "name": "spending-breakdown",
+  "version": "1.0.0",
+  "description": "Chase transaction categorizer with real-time push notifications",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "setup": "node setup.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "googleapis": "^144.0.0",
+    "web-push": "^3.6.7"
+  }
+}

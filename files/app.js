@@ -28,6 +28,23 @@ function uid() {
   return 'id_' + Math.random().toString(36).slice(2, 9);
 }
 
+// ── Persistence ───────────────────────────────────────────────────────────────
+
+function saveCategories() {
+  localStorage.setItem('chase_categories', JSON.stringify(categories));
+}
+
+function saveTxMap() {
+  localStorage.setItem('chase_tx_map', JSON.stringify(txCategoryMap));
+}
+
+(function loadPersistedState() {
+  const savedCats = localStorage.getItem('chase_categories');
+  if (savedCats) try { categories = JSON.parse(savedCats); } catch (_) {}
+  const savedMap = localStorage.getItem('chase_tx_map');
+  if (savedMap) try { txCategoryMap = JSON.parse(savedMap); } catch (_) {}
+})();
+
 // ── CSV Parsing ─────────────────────────────────────────────────────────────
 
 function parseChaseCSV(text) {
@@ -105,6 +122,7 @@ function renderCategoryManager() {
     `;
     row.querySelector('input').addEventListener('input', e => {
       cat.name = e.target.value;
+      saveCategories();
       renderCategoryBubbles();
       renderChart();
     });
@@ -114,6 +132,8 @@ function renderCategoryManager() {
         if (txCategoryMap[tid] === cat.id) delete txCategoryMap[tid];
       });
       categories = categories.filter(c => c.id !== cat.id);
+      saveCategories();
+      saveTxMap();
       renderCategoryManager();
       renderTransactions();
       renderCategoryBubbles();
@@ -130,6 +150,7 @@ function renderCategoryManager() {
       input.click();
       input.addEventListener('input', ev => {
         cat.color = ev.target.value;
+        saveCategories();
         renderCategoryManager();
         renderTransactions();
         renderCategoryBubbles();
@@ -171,7 +192,7 @@ function renderTransactions() {
     const catId = txCategoryMap[tx.id];
     const cat = catId ? categories.find(c => c.id === catId) : null;
     const div = document.createElement('div');
-    div.className = 'tx-card' + (cat ? ' has-category' : '');
+    div.className = 'tx-card' + (cat ? ' has-category' : '') + (tx.isNew ? ' is-new' : '');
     div.draggable = true;
     div.dataset.txid = tx.id;
     if (cat) div.style.setProperty('--cat-color', cat.color);
@@ -322,7 +343,13 @@ function renderCategoryBubbles() {
       e.preventDefault();
       div.style.background = cat.color + '28';
       if (dragTxId) {
+        const tx = transactions.find(t => t.id === dragTxId);
         txCategoryMap[dragTxId] = cat.id;
+        saveTxMap();
+        if (tx?.fromServer) {
+          fetch(`/api/transactions/${dragTxId}`, { method: 'DELETE' }).catch(() => {});
+          tx.isNew = false;
+        }
         dragTxId = null;
         renderTransactions();
         renderCategoryBubbles();
@@ -382,6 +409,7 @@ function renderBubbleDetail(el) {
   panel.querySelectorAll('[data-remove]').forEach(btn => {
     btn.addEventListener('click', () => {
       delete txCategoryMap[btn.dataset.remove];
+      saveTxMap();
       renderTransactions();
       renderCategoryBubbles();
       renderChart();
@@ -484,11 +512,54 @@ function exportCSV() {
   a.click();
 }
 
+// ── Server transaction sync ───────────────────────────────────────────────────
+
+async function fetchPendingTransactions() {
+  let serverTxs;
+  try {
+    const res = await fetch('/api/transactions');
+    if (!res.ok) return;
+    serverTxs = await res.json();
+  } catch (_) {
+    return; // server not running — silently skip
+  }
+
+  if (!serverTxs.length) return;
+
+  const existingIds = new Set(transactions.map(t => t.id));
+  const newTxs = serverTxs.filter(t => !existingIds.has(t.id));
+  if (!newTxs.length) return;
+
+  // Prepend new server transactions and mark them so they stand out
+  newTxs.forEach(t => { t.isNew = true; });
+  transactions = [...newTxs, ...transactions];
+
+  // Show the main view if this is the first data loaded
+  if (document.getElementById('mainContent').classList.contains('hidden')) {
+    document.getElementById('mainContent').classList.remove('hidden');
+    document.getElementById('dropZone').style.display = 'none';
+    renderCategoryManager();
+  }
+
+  renderTransactions();
+  renderCategoryBubbles();
+  renderChart();
+  updateSummary();
+}
+
 // ── Load & Reset ──────────────────────────────────────────────────────────────
 
 function loadTransactions(txs) {
-  transactions = txs;
-  txCategoryMap = {};
+  // Keep any server-sourced transactions already in memory
+  const serverTxs = transactions.filter(t => t.fromServer);
+  const serverIds = new Set(serverTxs.map(t => t.id));
+  transactions = [...serverTxs, ...txs.filter(t => !serverIds.has(t.id))];
+  // Reset map but restore saved categorizations for server transactions
+  const rawMap = localStorage.getItem('chase_tx_map');
+  const savedMap = rawMap ? JSON.parse(rawMap) : {};
+  txCategoryMap = Object.fromEntries(
+    Object.entries(savedMap).filter(([id]) => serverIds.has(id))
+  );
   document.getElementById('mainContent').classList.remove('hidden');
   document.getElementById('dropZone').style.display = 'none';
   renderCategoryManager();
@@ -504,6 +575,7 @@ function resetApp() {
   bubbles = [];
   activeBubbleCatId = null;
   stopBubbles();
+  localStorage.removeItem('chase_tx_map');
   if (pieChart) { pieChart.destroy(); pieChart = null; }
   document.getElementById('mainContent').classList.add('hidden');
   document.getElementById('dropZone').style.display = '';
@@ -547,6 +619,7 @@ document.getElementById('addCatBtn').addEventListener('click', () => {
   const usedColors = new Set(categories.map(c => c.color));
   const color = PALETTE.find(p => !usedColors.has(p)) || PALETTE[categories.length % PALETTE.length];
   categories.push({ id: uid(), name: 'New category', color });
+  saveCategories();
   renderCategoryManager();
   renderCategoryBubbles();
   renderChart();
@@ -597,3 +670,7 @@ categoryColumnsEl.addEventListener('dragover', e => {
     categoryColumnsEl.scrollTop += speed;
   }
 });
+
+// Poll server for new transactions on load and every 30 seconds
+fetchPendingTransactions();
+setInterval(fetchPendingTransactions, 30_000);
