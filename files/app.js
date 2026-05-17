@@ -1,0 +1,599 @@
+const PALETTE = [
+  '#3266ad', '#c94d3f', '#2e9b6e', '#c97d2f',
+  '#7a52b8', '#2b8fad', '#b8525e', '#4a9e6b',
+  '#9b6e2b', '#5274c4'
+];
+
+const MIN_R = 48;
+const MAX_R = 130;
+
+let transactions = [];
+let bubbles = [];
+let bubbleRAF = null;
+let activeBubbleCatId = null;
+let bubbleAreaW = 460;
+let bubbleAreaH = 560;
+let categories = [
+  { id: uid(), name: 'Food & Dining',    color: PALETTE[0] },
+  { id: uid(), name: 'Shopping',         color: PALETTE[1] },
+  { id: uid(), name: 'Transportation',   color: PALETTE[2] },
+];
+let txCategoryMap = {};
+let dragTxId = null;
+let pieChart = null;
+let searchQuery = '';
+let filterMode = 'all';
+
+function uid() {
+  return 'id_' + Math.random().toString(36).slice(2, 9);
+}
+
+// ── CSV Parsing ─────────────────────────────────────────────────────────────
+
+function parseChaseCSV(text) {
+  const lines = text.trim().split('\n');
+  let headerIdx = -1;
+  let headers = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const cols = splitCSVLine(lines[i]).map(c => c.toLowerCase());
+    if (cols.some(c => c.includes('description')) && cols.some(c => c.includes('amount'))) {
+      headerIdx = i;
+      headers = cols;
+      break;
+    }
+  }
+
+  if (headerIdx === -1) {
+    // Fallback: assume first line is header
+    headerIdx = 0;
+    headers = splitCSVLine(lines[0]).map(c => c.toLowerCase());
+  }
+
+  const dateCol = headers.findIndex(h => h.includes('transaction date') || h === 'date' || h.includes('post date'));
+  const descCol = headers.findIndex(h => h.includes('description') || h.includes('merchant') || h.includes('name'));
+  const amtCol  = headers.findIndex(h => h === 'amount' || h.includes('debit'));
+
+  if (descCol === -1 || amtCol === -1) {
+    throw new Error('Could not find required columns (Description, Amount) in the CSV.');
+  }
+
+  const results = [];
+  for (let i = headerIdx + 1; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    const cols = splitCSVLine(lines[i]);
+    const rawAmt = cols[amtCol] || '';
+    const amt = parseFloat(rawAmt.replace(/[^0-9.\-]/g, ''));
+    if (isNaN(amt) || amt >= 0) continue; // only debits (negative amounts)
+    results.push({
+      id:     uid(),
+      date:   dateCol >= 0 ? (cols[dateCol] || '') : '',
+      name:   cols[descCol] || 'Unknown',
+      amount: Math.abs(amt),
+    });
+  }
+  return results;
+}
+
+function splitCSVLine(line) {
+  const cols = [];
+  let cur = '', inQuote = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') { inQuote = !inQuote; continue; }
+    if (ch === ',' && !inQuote) { cols.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  cols.push(cur.trim());
+  return cols;
+}
+
+// ── Render: Category Manager ────────────────────────────────────────────────
+
+function renderCategoryManager() {
+  const el = document.getElementById('categoryManager');
+  el.innerHTML = '';
+  categories.forEach(cat => {
+    const row = document.createElement('div');
+    row.className = 'category-row';
+    row.innerHTML = `
+      <div class="color-dot" style="background:${cat.color}" title="Click to change color" data-id="${cat.id}"></div>
+      <input class="cat-input" value="${escHtml(cat.name)}" data-id="${cat.id}" placeholder="Category name">
+      <button class="btn-icon" title="Remove category" data-remove="${cat.id}">
+        <i class="ti ti-x"></i>
+      </button>
+    `;
+    row.querySelector('input').addEventListener('input', e => {
+      cat.name = e.target.value;
+      renderCategoryBubbles();
+      renderChart();
+    });
+    row.querySelector('[data-remove]').addEventListener('click', () => {
+      if (!confirm(`Remove category "${cat.name}"? Assigned transactions will become uncategorized.`)) return;
+      Object.keys(txCategoryMap).forEach(tid => {
+        if (txCategoryMap[tid] === cat.id) delete txCategoryMap[tid];
+      });
+      categories = categories.filter(c => c.id !== cat.id);
+      renderCategoryManager();
+      renderTransactions();
+      renderCategoryBubbles();
+      renderChart();
+      updateSummary();
+    });
+    row.querySelector('.color-dot').addEventListener('click', e => {
+      const input = document.createElement('input');
+      input.type = 'color';
+      input.value = cat.color;
+      input.style.position = 'fixed';
+      input.style.opacity = '0';
+      document.body.appendChild(input);
+      input.click();
+      input.addEventListener('input', ev => {
+        cat.color = ev.target.value;
+        renderCategoryManager();
+        renderTransactions();
+        renderCategoryBubbles();
+        renderChart();
+      });
+      input.addEventListener('blur', () => document.body.removeChild(input));
+    });
+    el.appendChild(row);
+  });
+}
+
+// ── Render: Transactions ─────────────────────────────────────────────────────
+
+function getVisibleTransactions() {
+  return transactions.filter(tx => {
+    const matchSearch = !searchQuery || tx.name.toLowerCase().includes(searchQuery) || tx.date.includes(searchQuery);
+    const catId = txCategoryMap[tx.id];
+    const matchFilter =
+      filterMode === 'all' ? true :
+      filterMode === 'categorized' ? !!catId :
+      filterMode === 'uncategorized' ? !catId : true;
+    return matchSearch && matchFilter;
+  });
+}
+
+function renderTransactions() {
+  const panel = document.getElementById('transactionsPanel');
+  panel.innerHTML = '';
+  document.getElementById('txCountBadge').textContent = transactions.length;
+
+  const visible = getVisibleTransactions();
+
+  if (visible.length === 0) {
+    panel.innerHTML = '<p style="text-align:center;font-size:13px;color:var(--text-hint);padding:1rem 0;">No transactions match your filter.</p>';
+    return;
+  }
+
+  visible.forEach(tx => {
+    const catId = txCategoryMap[tx.id];
+    const cat = catId ? categories.find(c => c.id === catId) : null;
+    const div = document.createElement('div');
+    div.className = 'tx-card' + (cat ? ' has-category' : '');
+    div.draggable = true;
+    div.dataset.txid = tx.id;
+    if (cat) div.style.setProperty('--cat-color', cat.color);
+    div.innerHTML = `
+      <i class="ti ti-grip-vertical drag-handle" aria-hidden="true"></i>
+      <div class="tx-info">
+        <div class="tx-name" title="${escHtml(tx.name)}">${escHtml(tx.name)}</div>
+        <div class="tx-date">${escHtml(tx.date)}</div>
+      </div>
+      <div class="tx-amount">$${tx.amount.toFixed(2)}</div>
+      ${cat ? `<span class="tx-cat-badge" style="background:${cat.color}22;color:${cat.color}">${escHtml(cat.name)}</span>` : ''}
+    `;
+    div.addEventListener('dragstart', e => {
+      dragTxId = tx.id;
+      setTimeout(() => div.classList.add('dragging'), 0);
+      e.dataTransfer.effectAllowed = 'move';
+    });
+    div.addEventListener('dragend', () => div.classList.remove('dragging'));
+    panel.appendChild(div);
+  });
+}
+
+// ── Bubble Physics ────────────────────────────────────────────────────────────
+
+function getBubbleRadius(amount, maxAmount) {
+  if (maxAmount <= 0 || amount <= 0) return MIN_R;
+  return MIN_R + (MAX_R - MIN_R) * Math.sqrt(amount / maxAmount);
+}
+
+function stopBubbles() {
+  if (bubbleRAF) { cancelAnimationFrame(bubbleRAF); bubbleRAF = null; }
+}
+
+function tickBubbles() {
+  const maxSpeed = 0.35;
+
+  bubbles.forEach(b => {
+    b.vx += (Math.random() - 0.5) * 0.03;
+    b.vy += (Math.random() - 0.5) * 0.03;
+    b.vx = Math.max(-maxSpeed, Math.min(maxSpeed, b.vx)) * 0.985;
+    b.vy = Math.max(-maxSpeed, Math.min(maxSpeed, b.vy)) * 0.985;
+    b.x += b.vx;
+    b.y += b.vy;
+    if (b.x - b.r < 2) { b.x = b.r + 2; b.vx = Math.abs(b.vx); }
+    if (b.x + b.r > bubbleAreaW - 2) { b.x = bubbleAreaW - b.r - 2; b.vx = -Math.abs(b.vx); }
+    if (b.y - b.r < 2) { b.y = b.r + 2; b.vy = Math.abs(b.vy); }
+    if (b.y + b.r > bubbleAreaH - 2) { b.y = bubbleAreaH - b.r - 2; b.vy = -Math.abs(b.vy); }
+  });
+
+  for (let i = 0; i < bubbles.length; i++) {
+    for (let j = i + 1; j < bubbles.length; j++) {
+      const a = bubbles[i], b = bubbles[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 0.01;
+      const minD = a.r + b.r + 4;
+      if (dist < minD) {
+        const push = (minD - dist) / dist * 0.5;
+        a.x -= dx * push; a.y -= dy * push;
+        b.x += dx * push; b.y += dy * push;
+        const dot = ((b.vx - a.vx) * dx + (b.vy - a.vy) * dy) / dist;
+        if (dot < 0) {
+          const nx = dx / dist, ny = dy / dist;
+          a.vx += dot * nx * 0.3; a.vy += dot * ny * 0.3;
+          b.vx -= dot * nx * 0.3; b.vy -= dot * ny * 0.3;
+        }
+      }
+    }
+  }
+
+  bubbles.forEach(b => {
+    if (b.el) {
+      b.el.style.left = Math.round(b.x - b.r) + 'px';
+      b.el.style.top = Math.round(b.y - b.r) + 'px';
+    }
+  });
+
+  bubbleRAF = requestAnimationFrame(tickBubbles);
+}
+
+// ── Render: Category Bubbles ──────────────────────────────────────────────────
+
+function renderCategoryBubbles() {
+  const el = document.getElementById('categoryColumns');
+
+  if (activeBubbleCatId !== null) {
+    renderBubbleDetail(el);
+    return;
+  }
+
+  stopBubbles();
+
+  bubbleAreaW = el.clientWidth  || bubbleAreaW;
+  bubbleAreaH = el.clientHeight || bubbleAreaH;
+
+  const catTotals = {};
+  categories.forEach(cat => {
+    catTotals[cat.id] = transactions
+      .filter(t => txCategoryMap[t.id] === cat.id)
+      .reduce((s, t) => s + t.amount, 0);
+  });
+  const maxAmount = Math.max(0, ...Object.values(catTotals));
+
+  const catIds = new Set(categories.map(c => c.id));
+  bubbles = bubbles.filter(b => catIds.has(b.catId));
+  const existingIds = new Set(bubbles.map(b => b.catId));
+
+  categories.forEach(cat => {
+    if (!existingIds.has(cat.id)) {
+      bubbles.push({
+        catId: cat.id,
+        x: bubbleAreaW / 2 + (Math.random() - 0.5) * 200,
+        y: bubbleAreaH / 2 + (Math.random() - 0.5) * 200,
+        vx: (Math.random() - 0.5) * 0.4,
+        vy: (Math.random() - 0.5) * 0.4,
+        r: MIN_R,
+        el: null,
+      });
+    }
+  });
+
+  bubbles.forEach(b => { b.r = getBubbleRadius(catTotals[b.catId] || 0, maxAmount); });
+
+  el.innerHTML = '';
+
+  bubbles.forEach(b => {
+    const cat = categories.find(c => c.id === b.catId);
+    if (!cat) return;
+    const total = catTotals[cat.id] || 0;
+    const count = transactions.filter(t => txCategoryMap[t.id] === cat.id).length;
+    const r = b.r;
+    const nameFontSize = Math.max(10, Math.min(14, Math.round(r * 0.22))) + 'px';
+    const amtFontSize  = Math.max(11, Math.min(17, Math.round(r * 0.26))) + 'px';
+
+    const div = document.createElement('div');
+    div.className = 'cat-bubble';
+    div.dataset.catid = cat.id;
+    div.style.cssText = `width:${r*2}px;height:${r*2}px;left:${Math.round(b.x-r)}px;top:${Math.round(b.y-r)}px;background:${cat.color}28;border:2.5px solid ${cat.color};color:${cat.color};`;
+    div.innerHTML = `
+      <span class="cat-bubble-name" style="font-size:${nameFontSize}">${escHtml(cat.name || 'Unnamed')}</span>
+      ${total > 0 ? `<span class="cat-bubble-amount" style="font-size:${amtFontSize}">$${total.toFixed(0)}</span>` : ''}
+      ${count > 0 ? `<span class="cat-bubble-count">${count} item${count !== 1 ? 's' : ''}</span>` : ''}
+    `;
+    b.el = div;
+
+    div.addEventListener('dragover', e => { e.preventDefault(); div.style.background = cat.color + '50'; });
+    div.addEventListener('dragleave', e => { if (!div.contains(e.relatedTarget)) div.style.background = cat.color + '28'; });
+    div.addEventListener('drop', e => {
+      e.preventDefault();
+      div.style.background = cat.color + '28';
+      if (dragTxId) {
+        txCategoryMap[dragTxId] = cat.id;
+        dragTxId = null;
+        renderTransactions();
+        renderCategoryBubbles();
+        renderChart();
+        updateSummary();
+      }
+    });
+    div.addEventListener('click', () => {
+      activeBubbleCatId = cat.id;
+      stopBubbles();
+      renderBubbleDetail(el);
+    });
+
+    el.appendChild(div);
+  });
+
+  tickBubbles();
+}
+
+function renderBubbleDetail(el) {
+  stopBubbles();
+  el.innerHTML = '';
+
+  const cat = categories.find(c => c.id === activeBubbleCatId);
+  if (!cat) { activeBubbleCatId = null; renderCategoryBubbles(); return; }
+
+  const txsInCat = transactions.filter(t => txCategoryMap[t.id] === cat.id);
+  const total = txsInCat.reduce((s, t) => s + t.amount, 0);
+
+  const panel = document.createElement('div');
+  panel.className = 'bubble-detail';
+  panel.innerHTML = `
+    <div class="bubble-detail-header">
+      <div class="color-dot" style="background:${cat.color}"></div>
+      <span class="bubble-detail-title">${escHtml(cat.name || 'Unnamed')}</span>
+      ${total > 0 ? `<span class="bubble-detail-total">$${total.toFixed(2)}</span>` : ''}
+      <span class="bubble-detail-close"><i class="ti ti-arrow-left"></i> Back</span>
+    </div>
+    <div class="bubble-detail-list">
+      ${txsInCat.length === 0
+        ? '<div class="bubble-detail-empty">No transactions yet.<br>Drag transactions here from the left panel.</div>'
+        : txsInCat.map(t => `
+          <div class="cat-tx-chip">
+            <span class="chip-name" title="${escHtml(t.name)}">${escHtml(t.name)}</span>
+            <span class="chip-amount">$${t.amount.toFixed(2)}</span>
+            <span class="chip-remove" data-remove="${t.id}" title="Remove">✕</span>
+          </div>`).join('')
+      }
+    </div>
+  `;
+
+  panel.querySelector('.bubble-detail-close').addEventListener('click', () => {
+    activeBubbleCatId = null;
+    renderCategoryBubbles();
+  });
+
+  panel.querySelectorAll('[data-remove]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      delete txCategoryMap[btn.dataset.remove];
+      renderTransactions();
+      renderCategoryBubbles();
+      renderChart();
+      updateSummary();
+    });
+  });
+
+  el.appendChild(panel);
+}
+
+// ── Render: Chart ────────────────────────────────────────────────────────────
+
+function renderChart() {
+  const canvas = document.getElementById('pieChart');
+  const emptyEl = document.getElementById('emptyChart');
+  const legendEl = document.getElementById('chartLegend');
+
+  const catTotals = categories
+    .map(cat => ({
+      cat,
+      total: transactions.filter(t => txCategoryMap[t.id] === cat.id).reduce((s, t) => s + t.amount, 0)
+    }))
+    .filter(d => d.total > 0)
+    .sort((a, b) => b.total - a.total);
+
+  if (catTotals.length === 0) {
+    emptyEl.style.display = 'flex';
+    legendEl.innerHTML = '';
+    if (pieChart) { pieChart.destroy(); pieChart = null; }
+    return;
+  }
+
+  emptyEl.style.display = 'none';
+  const grandTotal = catTotals.reduce((s, d) => s + d.total, 0);
+
+  legendEl.innerHTML = catTotals.map(d => `
+    <div class="legend-item">
+      <div class="legend-swatch" style="background:${d.cat.color}"></div>
+      <span class="legend-label">${escHtml(d.cat.name || 'Unnamed')}</span>
+      <span class="legend-amount">$${d.total.toFixed(2)}</span>
+      <span class="legend-pct">${Math.round(d.total / grandTotal * 100)}%</span>
+    </div>
+  `).join('');
+
+  if (pieChart) pieChart.destroy();
+  pieChart = new Chart(canvas, {
+    type: 'doughnut',
+    data: {
+      labels: catTotals.map(d => d.cat.name || 'Unnamed'),
+      datasets: [{
+        data: catTotals.map(d => parseFloat(d.total.toFixed(2))),
+        backgroundColor: catTotals.map(d => d.cat.color),
+        borderWidth: 2,
+        borderColor: getComputedStyle(document.documentElement).getPropertyValue('--surface').trim() || '#fff',
+        hoverOffset: 8,
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      cutout: '58%',
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          callbacks: {
+            label: ctx => ` $${ctx.parsed.toFixed(2)} (${Math.round(ctx.parsed / grandTotal * 100)}%)`
+          }
+        }
+      }
+    }
+  });
+}
+
+// ── Summary ───────────────────────────────────────────────────────────────────
+
+function updateSummary() {
+  const total = transactions.reduce((s, t) => s + t.amount, 0);
+  const catCount = transactions.filter(t => txCategoryMap[t.id]).length;
+  const uncatTotal = transactions.filter(t => !txCategoryMap[t.id]).reduce((s, t) => s + t.amount, 0);
+  document.getElementById('totalCount').textContent = transactions.length;
+  document.getElementById('totalSpent').textContent = '$' + total.toFixed(2);
+  document.getElementById('categorizedCount').textContent = `${catCount} / ${transactions.length}`;
+  document.getElementById('uncategorizedAmount').textContent = '$' + uncatTotal.toFixed(2);
+}
+
+// ── Export ────────────────────────────────────────────────────────────────────
+
+function exportCSV() {
+  const rows = [['Date', 'Description', 'Amount', 'Category']];
+  transactions.forEach(tx => {
+    const catId = txCategoryMap[tx.id];
+    const cat = catId ? categories.find(c => c.id === catId) : null;
+    rows.push([tx.date, tx.name, tx.amount.toFixed(2), cat ? cat.name : '']);
+  });
+  const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'categorized_transactions.csv';
+  a.click();
+}
+
+// ── Load & Reset ──────────────────────────────────────────────────────────────
+
+function loadTransactions(txs) {
+  transactions = txs;
+  txCategoryMap = {};
+  document.getElementById('mainContent').classList.remove('hidden');
+  document.getElementById('dropZone').style.display = 'none';
+  renderCategoryManager();
+  renderTransactions();
+  renderCategoryBubbles();
+  renderChart();
+  updateSummary();
+}
+
+function resetApp() {
+  transactions = [];
+  txCategoryMap = {};
+  bubbles = [];
+  activeBubbleCatId = null;
+  stopBubbles();
+  if (pieChart) { pieChart.destroy(); pieChart = null; }
+  document.getElementById('mainContent').classList.add('hidden');
+  document.getElementById('dropZone').style.display = '';
+  document.getElementById('fileInput').value = '';
+}
+
+function readFile(file) {
+  if (!file || !file.name.toLowerCase().endsWith('.csv')) {
+    alert('Please upload a .csv file.');
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = e => {
+    try {
+      const txs = parseChaseCSV(e.target.result);
+      if (txs.length === 0) {
+        alert('No debit transactions found. Make sure this is a Chase activity CSV with negative amounts.');
+        return;
+      }
+      loadTransactions(txs);
+    } catch (err) {
+      alert('Error parsing CSV: ' + err.message);
+    }
+  };
+  reader.readAsText(file);
+}
+
+// ── Utility ───────────────────────────────────────────────────────────────────
+
+function escHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// ── Event Listeners ───────────────────────────────────────────────────────────
+
+document.getElementById('addCatBtn').addEventListener('click', () => {
+  const usedColors = new Set(categories.map(c => c.color));
+  const color = PALETTE.find(p => !usedColors.has(p)) || PALETTE[categories.length % PALETTE.length];
+  categories.push({ id: uid(), name: 'New category', color });
+  renderCategoryManager();
+  renderCategoryBubbles();
+  renderChart();
+});
+
+document.getElementById('exportBtn').addEventListener('click', exportCSV);
+document.getElementById('resetBtn').addEventListener('click', resetApp);
+
+document.getElementById('browseBtn').addEventListener('click', () => {
+  document.getElementById('fileInput').click();
+});
+
+document.getElementById('fileInput').addEventListener('change', e => {
+  if (e.target.files[0]) readFile(e.target.files[0]);
+});
+
+const dropZone = document.getElementById('dropZone');
+dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('drag-over'); });
+dropZone.addEventListener('dragleave', e => {
+  if (!dropZone.contains(e.relatedTarget)) dropZone.classList.remove('drag-over');
+});
+dropZone.addEventListener('drop', e => {
+  e.preventDefault();
+  dropZone.classList.remove('drag-over');
+  const file = e.dataTransfer.files[0];
+  if (file) readFile(file);
+});
+
+document.getElementById('searchInput').addEventListener('input', e => {
+  searchQuery = e.target.value.toLowerCase().trim();
+  renderTransactions();
+});
+
+document.getElementById('filterSelect').addEventListener('change', e => {
+  filterMode = e.target.value;
+  renderTransactions();
+});
+
+const categoryColumnsEl = document.getElementById('categoryColumns');
+categoryColumnsEl.addEventListener('dragover', e => {
+  e.preventDefault();
+  const rect = categoryColumnsEl.getBoundingClientRect();
+  const threshold = 60;
+  const speed = 6;
+  if (e.clientY - rect.top < threshold) {
+    categoryColumnsEl.scrollTop -= speed;
+  } else if (rect.bottom - e.clientY < threshold) {
+    categoryColumnsEl.scrollTop += speed;
+  }
+});

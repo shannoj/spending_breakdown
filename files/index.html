@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Chase Transaction Categorizer</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/tabler-icons/2.30.0/iconfont/tabler-icons.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-wrapper">
+    <header class="app-header">
+      <h1>Chase Categorizer</h1>
+      <p class="subtitle">Upload your Chase CSV, drag transactions into categories, visualize spending</p>
+    </header>
+
+    <main id="app">
+      <div class="drop-zone" id="dropZone">
+        <input type="file" id="fileInput" accept=".csv">
+        <i class="ti ti-file-spreadsheet"></i>
+        <p>Drop your Chase CSV here, or <span id="browseBtn">browse</span></p>
+        <p class="hint">Export from Chase → Account → Download account activity → CSV</p>
+      </div>
+
+      <div id="mainContent" class="main-content hidden">
+        <div class="summary-cards">
+          <div class="summary-card">
+            <div class="label">Total transactions</div>
+            <div class="value" id="totalCount">0</div>
+          </div>
+          <div class="summary-card">
+            <div class="label">Total spent</div>
+            <div class="value" id="totalSpent">$0</div>
+          </div>
+          <div class="summary-card">
+            <div class="label">Categorized</div>
+            <div class="value" id="categorizedCount">0 / 0</div>
+          </div>
+          <div class="summary-card">
+            <div class="label">Uncategorized $</div>
+            <div class="value" id="uncategorizedAmount">$0</div>
+          </div>
+        </div>
+
+        <section class="categories-section">
+          <div class="section-header">
+            <span class="section-title">Categories</span>
+            <button class="btn-add" id="addCatBtn">
+              <i class="ti ti-plus"></i> Add category
+            </button>
+          </div>
+          <div class="category-manager" id="categoryManager"></div>
+        </section>
+
+        <div class="main-layout">
+          <section class="transactions-section">
+            <div class="section-header">
+              <span class="section-title">Transactions</span>
+              <span class="count-badge" id="txCountBadge">0</span>
+            </div>
+            <div class="filter-row">
+              <input type="text" id="searchInput" placeholder="Search transactions..." class="search-input">
+              <select id="filterSelect" class="filter-select">
+                <option value="all">All</option>
+                <option value="uncategorized">Uncategorized</option>
+                <option value="categorized">Categorized</option>
+              </select>
+            </div>
+            <div class="transactions-panel" id="transactionsPanel"></div>
+          </section>
+
+          <section class="drop-columns-section">
+            <div class="section-header">
+              <span class="section-title">Drop into categories</span>
+            </div>
+            <div class="category-columns" id="categoryColumns"></div>
+          </section>
+        </div>
+
+        <section class="chart-section">
+          <div class="section-header">
+            <span class="section-title">Spending by category</span>
+            <button class="btn-export" id="exportBtn">
+              <i class="ti ti-download"></i> Export CSV
+            </button>
+          </div>
+          <div class="chart-layout">
+            <div class="chart-container">
+              <canvas id="pieChart" role="img" aria-label="Doughnut chart of spending by category">Spending by category.</canvas>
+              <div class="empty-chart" id="emptyChart">
+                Drag transactions into categories<br>to see the chart
+              </div>
+            </div>
+            <div class="chart-legend" id="chartLegend"></div>
+          </div>
+        </section>
+
+        <button class="btn-reset" id="resetBtn">
+          <i class="ti ti-refresh"></i> Load new file
+        </button>
+      </div>
+    </main>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
