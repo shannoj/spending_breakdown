@@ -6,7 +6,6 @@ require('dotenv').config();
 const http = require('http');
 const fs   = require('fs');
 const path = require('path');
-const url  = require('url');
 
 const webPush   = require('web-push');
 const { google } = require('googleapis');
@@ -57,12 +56,23 @@ function buildGmailClient() {
 }
 
 function parseChaseSubject(subject) {
-  // Pattern 1: "Your $47.23 transaction with TRADER JOE'S"
-  let m = subject.match(/Your \$([0-9,]+\.\d{2}) transaction with (.+)/i);
+  // Pattern 1: "Your $47.23 transaction with TRADER JOE'S" / "You made a $8.07 transaction with QFC"
+  let m = subject.match(/(?:Your|You made a) \$([0-9,]+\.\d{2}) transaction with (.+)/i);
   if (m) return { amount: parseFloat(m[1].replace(',', '')), name: m[2].trim().toUpperCase() };
 
   // Pattern 2: "A transaction of $47.23 was made at TRADER JOE'S"
   m = subject.match(/transaction of \$([0-9,]+\.\d{2}) (?:was made )?at (.+)/i);
+  if (m) return { amount: parseFloat(m[1].replace(',', '')), name: m[2].trim().toUpperCase() };
+
+  // Pattern 3: "Your transaction of $47.23 at TRADER JOE'S"
+  m = subject.match(/Your transaction of \$([0-9,]+\.\d{2}) at (.+)/i);
+  if (m) return { amount: parseFloat(m[1].replace(',', '')), name: m[2].trim().toUpperCase() };
+
+  // Pattern 4: "Merchant name $47.23" / "You made a $47.23 purchase at MERCHANT"
+  m = subject.match(/purchase of \$([0-9,]+\.\d{2}) at (.+)/i);
+  if (m) return { amount: parseFloat(m[1].replace(',', '')), name: m[2].trim().toUpperCase() };
+
+  m = subject.match(/\$([0-9,]+\.\d{2}) purchase at (.+)/i);
   if (m) return { amount: parseFloat(m[1].replace(',', '')), name: m[2].trim().toUpperCase() };
 
   return null;
@@ -114,7 +124,7 @@ async function pollGmail(gmail) {
 
     const parsed = parseChaseSubject(subject);
     if (!parsed) {
-      // Mark as processed so we don't keep re-fetching it
+      console.log(`[Gmail] Unrecognized subject (skipping): "${subject}"`);
       state.processedIds.push({ id: msg.id, ts: Date.now() });
       continue;
     }
@@ -180,7 +190,7 @@ const MIME = {
 // ── HTTP server ───────────────────────────────────────────────────────────────
 
 const server = http.createServer(async (req, res) => {
-  const parsed = url.parse(req.url, true);
+  const parsed = new URL(req.url, `http://localhost:${PORT}`);
   const pathname = parsed.pathname;
 
   // CORS for local dev
