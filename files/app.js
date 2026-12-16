@@ -24,6 +24,8 @@ let dragTxId = null;
 let pieChart = null;
 let searchQuery = '';
 let filterMode = 'all';
+let closingDay = null;     // day of the month the statement closes
+let selectedCycle = 'all'; // 'all' or a cycle's closing date as a timestamp
 
 function uid() {
   return 'id_' + Math.random().toString(36).slice(2, 9);
@@ -47,6 +49,7 @@ let synced = null;
 let pushing = false;
 
 (function loadPersistedState() {
+  closingDay = Number(localStorage.getItem('chase_closing_day')) || null;
   try { synced = JSON.parse(localStorage.getItem('chase_synced')); } catch (_) {}
   const savedCats = localStorage.getItem('chase_categories');
   if (savedCats) try { categories = JSON.parse(savedCats); } catch (_) {}
@@ -60,6 +63,65 @@ let pushing = false;
     if (!catIds.has(txCategoryMap[id])) delete txCategoryMap[id];
   });
 })();
+
+function saveClosingDay() {
+  localStorage.setItem('chase_closing_day', closingDay ?? '');
+  pushState();
+}
+
+// ── Billing cycles ───────────────────────────────────────────────────────────
+
+// Closing date for a month; day 31 means the last day of shorter months
+function closingDate(year, month) {
+  const lastDay = new Date(year, month + 1, 0).getDate();
+  return new Date(year, month, Math.min(closingDay, lastDay));
+}
+
+// The closing date (timestamp) of the cycle a charge falls in, or null if undated
+function cycleOf(tx) {
+  const d = new Date(tx.date);
+  if (!closingDay || isNaN(d)) return null;
+  const close = closingDate(d.getFullYear(), d.getMonth());
+  return (d <= close ? close : closingDate(d.getFullYear(), d.getMonth() + 1)).getTime();
+}
+
+function cycleLabel(end) {
+  const e = new Date(end);
+  const start = closingDate(e.getFullYear(), e.getMonth() - 1);
+  start.setDate(start.getDate() + 1);
+  const fmt = d => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  return `${fmt(start)} – ${fmt(e)}, ${e.getFullYear()}`;
+}
+
+function cycleTransactions() {
+  return selectedCycle === 'all' ? transactions : transactions.filter(t => cycleOf(t) === selectedCycle);
+}
+
+function renderCycleControls() {
+  const totals = new Map();
+  transactions.forEach(t => {
+    const end = cycleOf(t);
+    if (end !== null) totals.set(end, (totals.get(end) || 0) + t.amount);
+  });
+  const ends = [...totals.keys()].sort((a, b) => b - a);
+  if (selectedCycle === 'latest') selectedCycle = ends[0] ?? 'all';
+  if (!totals.has(selectedCycle)) selectedCycle = 'all';
+
+  const select = document.getElementById('cycleSelect');
+  select.innerHTML = '<option value="all">All charges</option>' + ends.map(end =>
+    `<option value="${end}">${cycleLabel(end)} · $${totals.get(end).toFixed(2)}</option>`).join('');
+  select.value = selectedCycle;
+  select.disabled = !closingDay;
+  const input = document.getElementById('closingDayInput');
+  if (document.activeElement !== input) input.value = closingDay ?? '';
+}
+
+function renderAll() {
+  renderTransactions();
+  renderCategoryBubbles();
+  renderChart();
+  updateSummary();
+}
 
 // ── CSV Parsing ─────────────────────────────────────────────────────────────
 
@@ -182,7 +244,7 @@ function renderCategoryManager() {
 // ── Render: Transactions ─────────────────────────────────────────────────────
 
 function getVisibleTransactions() {
-  return transactions.filter(tx => {
+  return cycleTransactions().filter(tx => {
     const matchSearch = !searchQuery || tx.name.toLowerCase().includes(searchQuery) || tx.date.includes(searchQuery);
     const catId = txCategoryMap[tx.id];
     const matchFilter =
@@ -205,9 +267,10 @@ function setTxCategory(txId, catId) {
 }
 
 function renderTransactions() {
+  renderCycleControls();
   const panel = document.getElementById('transactionsPanel');
   panel.innerHTML = '';
-  document.getElementById('txCountBadge').textContent = transactions.length;
+  document.getElementById('txCountBadge').textContent = cycleTransactions().length;
 
   const visible = getVisibleTransactions();
 
@@ -320,9 +383,10 @@ function renderCategoryBubbles() {
   bubbleAreaW = el.clientWidth  || bubbleAreaW;
   bubbleAreaH = el.clientHeight || bubbleAreaH;
 
+  const cycleTxs = cycleTransactions();
   const catTotals = {};
   categories.forEach(cat => {
-    catTotals[cat.id] = transactions
+    catTotals[cat.id] = cycleTxs
       .filter(t => txCategoryMap[t.id] === cat.id)
       .reduce((s, t) => s + t.amount, 0);
   });
@@ -354,7 +418,7 @@ function renderCategoryBubbles() {
     const cat = categories.find(c => c.id === b.catId);
     if (!cat) return;
     const total = catTotals[cat.id] || 0;
-    const count = transactions.filter(t => txCategoryMap[t.id] === cat.id).length;
+    const count = cycleTxs.filter(t => txCategoryMap[t.id] === cat.id).length;
     const r = b.r;
     const nameFontSize = Math.max(10, Math.min(14, Math.round(r * 0.22))) + 'px';
     const amtFontSize  = Math.max(11, Math.min(17, Math.round(r * 0.26))) + 'px';
@@ -399,7 +463,7 @@ function renderBubbleDetail(el) {
   const cat = categories.find(c => c.id === activeBubbleCatId);
   if (!cat) { activeBubbleCatId = null; renderCategoryBubbles(); return; }
 
-  const txsInCat = transactions.filter(t => txCategoryMap[t.id] === cat.id);
+  const txsInCat = cycleTransactions().filter(t => txCategoryMap[t.id] === cat.id);
   const total = txsInCat.reduce((s, t) => s + t.amount, 0);
 
   const panel = document.createElement('div');
@@ -445,10 +509,11 @@ function renderChart() {
   const emptyEl = document.getElementById('emptyChart');
   const legendEl = document.getElementById('chartLegend');
 
+  const cycleTxs = cycleTransactions();
   const catTotals = categories
     .map(cat => ({
       cat,
-      total: transactions.filter(t => txCategoryMap[t.id] === cat.id).reduce((s, t) => s + t.amount, 0)
+      total: cycleTxs.filter(t => txCategoryMap[t.id] === cat.id).reduce((s, t) => s + t.amount, 0)
     }))
     .filter(d => d.total > 0)
     .sort((a, b) => b.total - a.total);
@@ -504,12 +569,13 @@ function renderChart() {
 // ── Summary ───────────────────────────────────────────────────────────────────
 
 function updateSummary() {
-  const total = transactions.reduce((s, t) => s + t.amount, 0);
-  const catCount = transactions.filter(t => txCategoryMap[t.id]).length;
-  const uncatTotal = transactions.filter(t => !txCategoryMap[t.id]).reduce((s, t) => s + t.amount, 0);
-  document.getElementById('totalCount').textContent = transactions.length;
+  const cycleTxs = cycleTransactions();
+  const total = cycleTxs.reduce((s, t) => s + t.amount, 0);
+  const catCount = cycleTxs.filter(t => txCategoryMap[t.id]).length;
+  const uncatTotal = cycleTxs.filter(t => !txCategoryMap[t.id]).reduce((s, t) => s + t.amount, 0);
+  document.getElementById('totalCount').textContent = cycleTxs.length;
   document.getElementById('totalSpent').textContent = '$' + total.toFixed(2);
-  document.getElementById('categorizedCount').textContent = `${catCount} / ${transactions.length}`;
+  document.getElementById('categorizedCount').textContent = `${catCount} / ${cycleTxs.length}`;
   document.getElementById('uncategorizedAmount').textContent = '$' + uncatTotal.toFixed(2);
 }
 
@@ -517,7 +583,7 @@ function updateSummary() {
 
 function exportCSV() {
   const rows = [['Date', 'Description', 'Amount', 'Category']];
-  transactions.forEach(tx => {
+  cycleTransactions().forEach(tx => {
     const catId = txCategoryMap[tx.id];
     const cat = catId ? categories.find(c => c.id === catId) : null;
     rows.push([tx.date, tx.name, tx.amount.toFixed(2), cat ? cat.name : '']);
@@ -571,6 +637,7 @@ async function fetchPendingTransactions() {
 function unsentChanges() {
   const patch = {};
   if (JSON.stringify(categories) !== JSON.stringify(synced.categories)) patch.categories = categories;
+  if (closingDay !== (synced.closingDay ?? null)) patch.closingDay = closingDay;
   const serverIds = new Set(transactions.filter(t => t.fromServer).map(t => t.id));
   const assignments = {};
   Object.entries(txCategoryMap).forEach(([id, catId]) => {
@@ -604,7 +671,11 @@ async function pushState() {
       const sent = JSON.parse(body); // snapshot: the live objects may have changed since
       const assignments = { ...synced.assignments, ...sent.assignments };
       Object.keys(assignments).forEach(id => { if (!assignments[id]) delete assignments[id]; });
-      setSynced({ categories: sent.categories || synced.categories, assignments });
+      setSynced({
+        categories: sent.categories || synced.categories,
+        assignments,
+        closingDay: 'closingDay' in sent ? sent.closingDay : synced.closingDay,
+      });
     }
     return true;
   } catch (_) {
@@ -642,6 +713,7 @@ async function pullState() {
       Object.entries(local.map).forEach(([id, catId]) => {
         if (!(id in txCategoryMap) && newId[catId]) txCategoryMap[id] = newId[catId];
       });
+      closingDay = remote.closingDay ?? closingDay;
     }
   } else {
     // A change made while fetching wins; it is sent now and the next sync catches up
@@ -657,6 +729,7 @@ async function pullState() {
     const csvIds = new Set(transactions.filter(t => !t.fromServer).map(t => t.id));
     const csvMap = Object.entries(txCategoryMap).filter(([id, catId]) => csvIds.has(id) && catIds.has(catId));
     categories = remote.categories;
+    closingDay = remote.closingDay ?? null;
     txCategoryMap = { ...Object.fromEntries(csvMap), ...remote.assignments };
     setSynced(remote);
   }
@@ -664,6 +737,7 @@ async function pullState() {
   transactions.forEach(t => { if (t.fromServer) t.isNew = !txCategoryMap[t.id]; });
   saveCategories();
   saveTxMap();
+  saveClosingDay();
   if (document.getElementById('mainContent').classList.contains('hidden')) return;
   renderCategoryManager();
   renderTransactions();
@@ -798,6 +872,23 @@ document.getElementById('searchInput').addEventListener('input', e => {
 document.getElementById('filterSelect').addEventListener('change', e => {
   filterMode = e.target.value;
   renderTransactions();
+});
+
+document.getElementById('cycleSelect').addEventListener('change', e => {
+  selectedCycle = e.target.value === 'all' ? 'all' : Number(e.target.value);
+  renderAll();
+});
+
+document.getElementById('closingDayInput').addEventListener('change', e => {
+  const day = Number(e.target.value);
+  if (e.target.value && !(Number.isInteger(day) && day >= 1 && day <= 31)) {
+    e.target.value = closingDay ?? '';
+    return;
+  }
+  closingDay = day || null;
+  selectedCycle = 'latest'; // show the newest cycle that has charges
+  saveClosingDay();
+  renderAll();
 });
 
 const categoryColumnsEl = document.getElementById('categoryColumns');

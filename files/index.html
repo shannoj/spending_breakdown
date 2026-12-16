@@ -24,6 +24,14 @@
       </div>
 
       <div id="mainContent" class="main-content hidden">
+        <div class="cycle-bar">
+          <label>Billing cycle
+            <select id="cycleSelect" class="filter-select"></select>
+          </label>
+          <label>Statement closing day
+            <input type="number" id="closingDayInput" class="filter-select" min="1" max="31" inputmode="numeric" placeholder="1–31">
+          </label>
+        </div>
         <div class="summary-cards">
           <div class="summary-card">
             <div class="label">Total transactions</div>

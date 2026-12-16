@@ -328,7 +328,7 @@ async function handleRequest(req, res) {
     return json(res, readJSON(CATEGORY_FILE, null));
   }
 
-  // POST /api/state — { categories?: full list, assignments?: { txId: categoryId | null } }
+  // POST /api/state — { categories?: full list, assignments?: { txId: categoryId | null }, closingDay?: 1-31 | null }
   if (req.method === 'POST' && pathname === '/api/state') {
     const body = await readBody(req);
     let patch;
@@ -340,6 +340,11 @@ async function handleRequest(req, res) {
         /^id_\w+$/.test(c?.id) && /^#[0-9a-f]{6}$/i.test(c.color) && typeof c.name === 'string');
       if (!ok) return err(res, 400, 'Invalid categories');
       state.categories = patch.categories.map(({ id, name, color }) => ({ id, name, color }));
+    }
+    if (patch?.closingDay !== undefined) {
+      const day = patch.closingDay;
+      if (day !== null && !(Number.isInteger(day) && day >= 1 && day <= 31)) return err(res, 400, 'Invalid closing day');
+      state.closingDay = day;
     }
     Object.assign(state.assignments, patch?.assignments);
     // Drop cleared assignments and those whose category is gone
