@@ -2,6 +2,7 @@
 /**
  * One-time setup: generates VAPID keys and walks through Google OAuth.
  * Run once with: node setup.js
+ * If Google access expires (invalid_grant): npm run reauth
  */
 
 const fs   = require('fs');
@@ -36,21 +37,26 @@ if (fs.existsSync(VAPID_FILE)) {
 
 // Check if .env already has a refresh token
 const existingEnv = fs.existsSync(ENV_FILE) ? fs.readFileSync(ENV_FILE, 'utf8') : '';
-if (existingEnv.includes('GOOGLE_REFRESH_TOKEN=') && !existingEnv.includes('GOOGLE_REFRESH_TOKEN=\n')) {
+const reauth = process.argv.includes('--reauth');
+const saved = require('dotenv').parse(existingEnv);
+if (!reauth && existingEnv.includes('GOOGLE_REFRESH_TOKEN=') && !existingEnv.includes('GOOGLE_REFRESH_TOKEN=\n')) {
   console.log('✓ Google credentials already in .env — skipping OAuth.');
   printSummary(vapidKeys);
   process.exit(0);
 }
 
-console.log('\n── Google OAuth Setup ──────────────────────────────────────────────');
-console.log('You need a Google Cloud project with the Gmail API enabled.');
-console.log('Steps:');
-console.log('  1. Go to https://console.cloud.google.com/');
-console.log('  2. Create a project (or select existing)');
-console.log('  3. Enable the Gmail API');
-console.log('  4. Go to APIs & Services → Credentials → Create Credentials → OAuth 2.0 Client ID');
-console.log('  5. Application type: Desktop app');
-console.log('  6. Download the JSON — copy the client_id and client_secret\n');
+const reuse = reauth && saved.GOOGLE_CLIENT_ID && saved.GOOGLE_CLIENT_SECRET;
+if (!reuse) {
+  console.log('\n── Google OAuth Setup ──────────────────────────────────────────────');
+  console.log('You need a Google Cloud project with the Gmail API enabled.');
+  console.log('Steps:');
+  console.log('  1. Go to https://console.cloud.google.com/');
+  console.log('  2. Create a project (or select existing)');
+  console.log('  3. Enable the Gmail API');
+  console.log('  4. Go to APIs & Services → Credentials → Create Credentials → OAuth 2.0 Client ID');
+  console.log('  5. Application type: Desktop app');
+  console.log('  6. Download the JSON — copy the client_id and client_secret\n');
+}
 
 const readline = require('readline');
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -58,8 +64,8 @@ const rl = readline.createInterface({ input: process.stdin, output: process.stdo
 const ask = q => new Promise(resolve => rl.question(q, resolve));
 
 (async () => {
-  const clientId     = (await ask('Paste your client_id:     ')).trim();
-  const clientSecret = (await ask('Paste your client_secret: ')).trim();
+  const clientId     = reuse ? saved.GOOGLE_CLIENT_ID : (await ask('Paste your client_id:     ')).trim();
+  const clientSecret = reuse ? saved.GOOGLE_CLIENT_SECRET : (await ask('Paste your client_secret: ')).trim();
 
   const oauth2Client = new google.auth.OAuth2(
     clientId,

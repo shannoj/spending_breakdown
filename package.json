@@ -5,7 +5,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "setup": "node setup.js"
+    "setup": "node setup.js",
+    "reauth": "node setup.js --reauth"
   },
   "dependencies": {
     "dotenv": "^16.4.5",

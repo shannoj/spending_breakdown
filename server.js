@@ -6,6 +6,8 @@ require('dotenv').config();
 const http = require('http');
 const fs   = require('fs');
 const path = require('path');
+const os     = require('os');
+const crypto = require('crypto');
 
 const webPush   = require('web-push');
 const { google } = require('googleapis');
@@ -16,11 +18,16 @@ const PORT       = process.env.PORT || 3000;
 const FILES_DIR  = path.join(__dirname, 'files');
 const DATA_DIR   = path.join(__dirname, 'data');
 const POLL_MS    = 60_000; // check Gmail every 60 seconds
+const DAY_MS     = 24 * 60 * 60 * 1000;
+const OVERLAP_MS = 7 * DAY_MS; // how far before the last successful check to search
 
 const VAPID_FILE  = path.join(DATA_DIR, 'vapid-keys.json');
 const SUBS_FILE   = path.join(DATA_DIR, 'push-subscriptions.json');
+// Every emailed transaction, categorized or not (the name predates keeping them all)
 const PENDING_FILE = path.join(DATA_DIR, 'pending-transactions.json');
 const STATE_FILE  = path.join(DATA_DIR, 'gmail-state.json');
+const CATEGORY_FILE = path.join(DATA_DIR, 'categories.json');
+const KEY_FILE    = path.join(DATA_DIR, 'access-key.txt');
 
 // ── Ensure data/ exists ───────────────────────────────────────────────────────
 
@@ -35,6 +42,44 @@ if (!fs.existsSync(VAPID_FILE)) {
 const { publicKey, privateKey } = JSON.parse(fs.readFileSync(VAPID_FILE, 'utf8'));
 webPush.setVapidDetails('mailto:admin@localhost', publicKey, privateKey);
 
+// ── Access key ────────────────────────────────────────────────────────────────
+// This computer needs no key; any other device must present it once.
+
+if (!fs.existsSync(KEY_FILE)) {
+  fs.writeFileSync(KEY_FILE, crypto.randomBytes(8).toString('hex'), { mode: 0o600 });
+}
+const ACCESS_KEY = fs.readFileSync(KEY_FILE, 'utf8').trim();
+if (!ACCESS_KEY) {
+  console.error('✗ data/access-key.txt is empty. Delete it and restart to get a new key.');
+  process.exit(1);
+}
+
+function keyMatches(value) {
+  const a = Buffer.from(value || '');
+  const b = Buffer.from(ACCESS_KEY);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// The Host check matters: tunnels and DNS-rebinding sites also arrive via loopback
+function isThisComputer(req) {
+  const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+  return loopback && /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(req.headers.host || '');
+}
+
+function hasKeyCookie(req) {
+  const m = (req.headers.cookie || '').match(/(?:^|;\s*)access_key=([^;]*)/);
+  return !!m && keyMatches(m[1]);
+}
+
+const KEY_PAGE = `<!DOCTYPE html><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Access key</title>
+<body style="font-family:system-ui;max-width:320px;margin:20vh auto;padding:0 16px">
+<h1 style="font-size:20px">Enter access key</h1>
+<p>It is printed in the terminal where the server runs.</p>
+<form action="/"><input name="key" aria-label="Access key" autocapitalize="none" autocomplete="off" style="font-size:16px;padding:8px">
+<button style="font-size:16px;padding:8px">Open</button></form>`;
+
 // ── Simple file-based data helpers ───────────────────────────────────────────
 
 function readJSON(file, fallback) {
@@ -42,7 +87,9 @@ function readJSON(file, fallback) {
   catch (_) { return fallback; }
 }
 function writeJSON(file, data) {
-  fs.writeFileSync(file, JSON.stringify(data, null, 2));
+  // Write then rename, so a crash mid-write can't corrupt the saved file
+  fs.writeFileSync(file + '.tmp', JSON.stringify(data, null, 2));
+  fs.renameSync(file + '.tmp', file);
 }
 
 // ── Gmail polling ─────────────────────────────────────────────────────────────
@@ -82,30 +129,59 @@ function uid() {
   return 'id_' + Math.random().toString(36).slice(2, 9);
 }
 
+let polling = false;
+
 async function pollGmail(gmail) {
-  const state = readJSON(STATE_FILE, { lastCheckedAt: null, processedIds: [] });
-  const pending = readJSON(PENDING_FILE, []);
-
-  // Prune processedIds older than 7 days to keep the file small
-  const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
-  state.processedIds = (state.processedIds || []).filter(e => e.ts > cutoff);
-  const processedSet = new Set(state.processedIds.map(e => e.id));
-
-  let query = 'from:no.reply.alerts@chase.com subject:transaction newer_than:2d';
-
-  let res;
+  if (polling) return; // a long catch-up can outlast the poll interval
+  polling = true;
   try {
-    res = await gmail.users.messages.list({ userId: 'me', q: query, maxResults: 20 });
+    await checkGmail(gmail);
+  } catch (err) {
+    console.error('[Gmail] poll error:', err.message);
+  } finally {
+    polling = false;
+  }
+}
+
+async function checkGmail(gmail) {
+  const startedAt = Date.now();
+  const state = readJSON(STATE_FILE, { lastCheckedAt: null, processedIds: [] });
+
+  // Prune old processedIds to keep the file small
+  const cutoff = startedAt - 30 * DAY_MS;
+  state.processedIds = (state.processedIds || []).filter(e => e.ts > cutoff);
+  const seen = new Set([
+    ...state.processedIds.map(e => e.id),
+    ...readJSON(PENDING_FILE, []).map(t => t.emailId),
+  ]);
+
+  // Search from the last successful check, so time spent offline is caught up
+  const lastChecked = Date.parse(state.lastCheckedAt) || startedAt;
+  const after = Math.floor((lastChecked - OVERLAP_MS) / 1000);
+  const query = `from:no.reply.alerts@chase.com subject:transaction after:${after}`;
+
+  const messages = [];
+  let pageToken;
+  try {
+    do {
+      const res = await gmail.users.messages.list({ userId: 'me', q: query, maxResults: 100, pageToken });
+      messages.push(...(res.data.messages || []));
+      pageToken = res.data.nextPageToken;
+    } while (pageToken);
   } catch (err) {
     console.error('[Gmail] list error:', err.message);
+    if (/invalid_grant/.test(err.message)) {
+      console.error('  Google sign-in has expired. Run: npm run reauth, then restart the server.');
+    }
     return;
   }
 
-  const messages = res.data.messages || [];
-  let newCount = 0;
+  const newTxs = [];
+  const toNotify = [];
+  let failed = false;
 
   for (const msg of messages) {
-    if (processedSet.has(msg.id)) continue;
+    if (seen.has(msg.id)) continue;
 
     let subject = '';
     let date = '';
@@ -119,13 +195,15 @@ async function pollGmail(gmail) {
       date    = headers.find(h => h.name === 'Date')?.value || '';
     } catch (err) {
       console.error('[Gmail] get error:', err.message);
+      failed = true;
       continue;
     }
+
+    state.processedIds.push({ id: msg.id, ts: Date.now() });
 
     const parsed = parseChaseSubject(subject);
     if (!parsed) {
       console.log(`[Gmail] Unrecognized subject (skipping): "${subject}"`);
-      state.processedIds.push({ id: msg.id, ts: Date.now() });
       continue;
     }
 
@@ -142,17 +220,19 @@ async function pollGmail(gmail) {
       emailId:    msg.id,
     };
 
-    pending.push(tx);
-    state.processedIds.push({ id: msg.id, ts: Date.now() });
-    newCount++;
-
+    newTxs.push(tx);
+    // Don't send a burst of notifications for old charges when catching up
+    if (startedAt - d.getTime() < DAY_MS) toNotify.push(tx);
     console.log(`[Gmail] New transaction: ${parsed.name} $${parsed.amount}`);
-    await sendPushToAll(tx);
   }
 
-  state.lastCheckedAt = new Date().toISOString();
+  // Save transactions before marking their emails processed or notifying
+  if (newTxs.length) writeJSON(PENDING_FILE, [...readJSON(PENDING_FILE, []), ...newTxs]);
+  // If an email couldn't be read, keep the old start point so it is retried
+  if (!failed) state.lastCheckedAt = new Date(startedAt).toISOString();
   writeJSON(STATE_FILE, state);
-  if (newCount > 0) writeJSON(PENDING_FILE, pending);
+
+  for (const tx of toNotify) await sendPushToAll(tx);
 }
 
 // ── Web Push ──────────────────────────────────────────────────────────────────
@@ -189,15 +269,35 @@ const MIME = {
 
 // ── HTTP server ───────────────────────────────────────────────────────────────
 
-const server = http.createServer(async (req, res) => {
-  const parsed = new URL(req.url, `http://localhost:${PORT}`);
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch(e => {
+    console.error('[HTTP] request error:', e.message);
+    if (res.headersSent) res.destroy(); else err(res, 500, 'Server error');
+  });
+});
+
+async function handleRequest(req, res) {
+  let parsed;
+  try { parsed = new URL(req.url, `http://localhost:${PORT}`); }
+  catch (_) { return err(res, 400, 'Bad request'); }
   const pathname = parsed.pathname;
 
-  // CORS for local dev
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+  if (!isThisComputer(req) && !hasKeyCookie(req)) {
+    if (pathname === '/' && keyMatches(parsed.searchParams.get('key'))) {
+      res.writeHead(302, {
+        'Set-Cookie': `access_key=${ACCESS_KEY}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000`,
+        'Location': '/',
+      });
+      return res.end();
+    }
+    res.writeHead(401, { 'Content-Type': 'text/html' });
+    return res.end(KEY_PAGE);
+  }
+
+  // Other websites can't send JSON here without a CORS preflight, which we never approve
+  if (req.method === 'POST' && !/^application\/json\b/i.test(req.headers['content-type'] || '')) {
+    return err(res, 415, 'Expected JSON');
+  }
 
   // ── API routes ──────────────────────────────────────────────────────────────
 
@@ -216,18 +316,38 @@ const server = http.createServer(async (req, res) => {
     const body = await readBody(req);
     let sub;
     try { sub = JSON.parse(body); } catch (_) { return err(res, 400, 'Invalid JSON'); }
+    if (typeof sub?.endpoint !== 'string') return err(res, 400, 'Invalid subscription');
     const subs = readJSON(SUBS_FILE, []);
     const exists = subs.some(s => s.endpoint === sub.endpoint);
     if (!exists) { subs.push(sub); writeJSON(SUBS_FILE, subs); }
     return json(res, { ok: true });
   }
 
-  // DELETE /api/transactions/:id
-  if (req.method === 'DELETE' && pathname.startsWith('/api/transactions/')) {
-    const id = pathname.slice('/api/transactions/'.length);
-    const pending = readJSON(PENDING_FILE, []);
-    const filtered = pending.filter(t => t.id !== id);
-    writeJSON(PENDING_FILE, filtered);
+  // GET /api/state — categories and assignments, shared by all devices (null until first save)
+  if (req.method === 'GET' && pathname === '/api/state') {
+    return json(res, readJSON(CATEGORY_FILE, null));
+  }
+
+  // POST /api/state — { categories?: full list, assignments?: { txId: categoryId | null } }
+  if (req.method === 'POST' && pathname === '/api/state') {
+    const body = await readBody(req);
+    let patch;
+    try { patch = JSON.parse(body); } catch (_) { return err(res, 400, 'Invalid JSON'); }
+    const state = readJSON(CATEGORY_FILE, { categories: [], assignments: {} });
+
+    if (patch?.categories) {
+      const ok = Array.isArray(patch.categories) && patch.categories.every(c =>
+        /^id_\w+$/.test(c?.id) && /^#[0-9a-f]{6}$/i.test(c.color) && typeof c.name === 'string');
+      if (!ok) return err(res, 400, 'Invalid categories');
+      state.categories = patch.categories.map(({ id, name, color }) => ({ id, name, color }));
+    }
+    Object.assign(state.assignments, patch?.assignments);
+    // Drop cleared assignments and those whose category is gone
+    const catIds = new Set(state.categories.map(c => c.id));
+    state.assignments = Object.fromEntries(
+      Object.entries(state.assignments).filter(([, catId]) => catIds.has(catId))
+    );
+    writeJSON(CATEGORY_FILE, state);
     return json(res, { ok: true });
   }
 
@@ -237,15 +357,15 @@ const server = http.createServer(async (req, res) => {
   filePath = path.join(FILES_DIR, filePath);
 
   // Security: prevent path traversal
-  if (!filePath.startsWith(FILES_DIR)) return err(res, 403, 'Forbidden');
+  if (!filePath.startsWith(FILES_DIR + path.sep)) return err(res, 403, 'Forbidden');
 
-  if (!fs.existsSync(filePath)) return err(res, 404, 'Not found');
+  if (!fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) return err(res, 404, 'Not found');
 
   const ext  = path.extname(filePath);
   const mime = MIME[ext] || 'application/octet-stream';
   res.writeHead(200, { 'Content-Type': mime });
-  fs.createReadStream(filePath).pipe(res);
-});
+  fs.createReadStream(filePath).on('error', () => res.destroy()).pipe(res);
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -260,7 +380,10 @@ function err(res, status, msg) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let body = '';
-    req.on('data', chunk => { body += chunk; });
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > 1_000_000) { req.destroy(); reject(new Error('Request too large')); }
+    });
     req.on('end', () => resolve(body));
     req.on('error', reject);
   });
@@ -270,7 +393,14 @@ function readBody(req) {
 
 server.listen(PORT, () => {
   console.log(`\n✓ Server running at http://localhost:${PORT}`);
-  console.log('  Open that URL in your browser to get started.\n');
+  console.log('  Open that URL in your browser to get started.');
+  const lan = Object.values(os.networkInterfaces()).flat().filter(i => i.family === 'IPv4' && !i.internal);
+  if (lan.length) {
+    console.log('\n  On your phone (same Wi-Fi), open:');
+    lan.forEach(i => console.log(`  http://${i.address}:${PORT}/?key=${ACCESS_KEY}`));
+    console.log('  Keep that link private: it gives access to your transactions.');
+  }
+  console.log('');
 });
 
 // Start Gmail polling if credentials are available

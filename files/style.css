@@ -231,6 +231,23 @@ body {
   white-space: nowrap;
 }
 
+/* Touch screens pick a category from a menu instead of dragging */
+.tx-cat-select { display: none; }
+@media (hover: none) and (pointer: coarse) {
+  .tx-cat-select {
+    display: block;
+    width: 112px;
+    flex-shrink: 0;
+    font-size: 16px; /* smaller makes iOS zoom in on focus */
+    padding: 6px;
+    border-radius: var(--radius-sm);
+    border: 0.5px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text);
+  }
+  .tx-cat-badge, .drag-handle { display: none; }
+}
+
 /* Bubble area */
 .category-columns {
   position: relative;

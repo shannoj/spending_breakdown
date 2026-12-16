@@ -18,6 +18,7 @@ let categories = [
   { id: uid(), name: 'Shopping',         color: PALETTE[1] },
   { id: uid(), name: 'Transportation',   color: PALETTE[2] },
 ];
+const DEFAULT_NAMES = categories.map(c => c.name);
 let txCategoryMap = {};
 let dragTxId = null;
 let pieChart = null;
@@ -32,17 +33,32 @@ function uid() {
 
 function saveCategories() {
   localStorage.setItem('chase_categories', JSON.stringify(categories));
+  pushState();
 }
 
 function saveTxMap() {
   localStorage.setItem('chase_tx_map', JSON.stringify(txCategoryMap));
+  pushState();
 }
 
+// What the server last had: { categories, assignments }. Differences from it are
+// this device's unsent changes. Null until this browser has synced once.
+let synced = null;
+let pushing = false;
+
 (function loadPersistedState() {
+  try { synced = JSON.parse(localStorage.getItem('chase_synced')); } catch (_) {}
   const savedCats = localStorage.getItem('chase_categories');
   if (savedCats) try { categories = JSON.parse(savedCats); } catch (_) {}
+  // The default categories get random ids, so save them or assignments won't match next load
+  else localStorage.setItem('chase_categories', JSON.stringify(categories));
   const savedMap = localStorage.getItem('chase_tx_map');
   if (savedMap) try { txCategoryMap = JSON.parse(savedMap); } catch (_) {}
+  // Drop assignments to categories that no longer exist
+  const catIds = new Set(categories.map(c => c.id));
+  Object.keys(txCategoryMap).forEach(id => {
+    if (!catIds.has(txCategoryMap[id])) delete txCategoryMap[id];
+  });
 })();
 
 // ── CSV Parsing ─────────────────────────────────────────────────────────────
@@ -123,6 +139,7 @@ function renderCategoryManager() {
     row.querySelector('input').addEventListener('input', e => {
       cat.name = e.target.value;
       saveCategories();
+      renderTransactions();
       renderCategoryBubbles();
       renderChart();
     });
@@ -176,6 +193,17 @@ function getVisibleTransactions() {
   });
 }
 
+function setTxCategory(txId, catId) {
+  if (catId) txCategoryMap[txId] = catId; else delete txCategoryMap[txId];
+  saveTxMap();
+  const tx = transactions.find(t => t.id === txId);
+  if (tx) tx.isNew = false;
+  renderTransactions();
+  renderCategoryBubbles();
+  renderChart();
+  updateSummary();
+}
+
 function renderTransactions() {
   const panel = document.getElementById('transactionsPanel');
   panel.innerHTML = '';
@@ -204,7 +232,12 @@ function renderTransactions() {
       </div>
       <div class="tx-amount">$${tx.amount.toFixed(2)}</div>
       ${cat ? `<span class="tx-cat-badge" style="background:${cat.color}22;color:${cat.color}">${escHtml(cat.name)}</span>` : ''}
+      <select class="tx-cat-select" aria-label="Category for ${escHtml(tx.name)}">
+        <option value="">Category…</option>
+        ${categories.map(c => `<option value="${c.id}"${c.id === catId ? ' selected' : ''}>${escHtml(c.name || 'Unnamed')}</option>`).join('')}
+      </select>
     `;
+    div.querySelector('select').addEventListener('change', e => setTxCategory(tx.id, e.target.value));
     div.addEventListener('dragstart', e => {
       dragTxId = tx.id;
       setTimeout(() => div.classList.add('dragging'), 0);
@@ -343,18 +376,8 @@ function renderCategoryBubbles() {
       e.preventDefault();
       div.style.background = cat.color + '28';
       if (dragTxId) {
-        const tx = transactions.find(t => t.id === dragTxId);
-        txCategoryMap[dragTxId] = cat.id;
-        saveTxMap();
-        if (tx?.fromServer) {
-          fetch(`/api/transactions/${dragTxId}`, { method: 'DELETE' }).catch(() => {});
-          tx.isNew = false;
-        }
+        setTxCategory(dragTxId, cat.id);
         dragTxId = null;
-        renderTransactions();
-        renderCategoryBubbles();
-        renderChart();
-        updateSummary();
       }
     });
     div.addEventListener('click', () => {
@@ -408,12 +431,7 @@ function renderBubbleDetail(el) {
 
   panel.querySelectorAll('[data-remove]').forEach(btn => {
     btn.addEventListener('click', () => {
-      delete txCategoryMap[btn.dataset.remove];
-      saveTxMap();
-      renderTransactions();
-      renderCategoryBubbles();
-      renderChart();
-      updateSummary();
+      setTxCategory(btn.dataset.remove, null);
     });
   });
 
@@ -530,8 +548,8 @@ async function fetchPendingTransactions() {
   const newTxs = serverTxs.filter(t => !existingIds.has(t.id));
   if (!newTxs.length) return;
 
-  // Prepend new server transactions and mark them so they stand out
-  newTxs.forEach(t => { t.isNew = true; });
+  // Prepend new server transactions and mark uncategorized ones so they stand out
+  newTxs.forEach(t => { t.isNew = !txCategoryMap[t.id]; });
   transactions = [...newTxs, ...transactions];
 
   // Show the main view if this is the first data loaded
@@ -547,18 +565,149 @@ async function fetchPendingTransactions() {
   updateSummary();
 }
 
+// ── Category sync between devices ─────────────────────────────────────────────
+
+// Unsent changes, or null. CSV rows exist only in this browser, so they aren't sent.
+function unsentChanges() {
+  const patch = {};
+  if (JSON.stringify(categories) !== JSON.stringify(synced.categories)) patch.categories = categories;
+  const serverIds = new Set(transactions.filter(t => t.fromServer).map(t => t.id));
+  const assignments = {};
+  Object.entries(txCategoryMap).forEach(([id, catId]) => {
+    if (synced.assignments[id] !== catId && (serverIds.has(id) || id in synced.assignments)) assignments[id] = catId;
+  });
+  Object.keys(synced.assignments).forEach(id => {
+    if (!(id in txCategoryMap)) assignments[id] = null;
+  });
+  if (Object.keys(assignments).length) patch.assignments = assignments;
+  return Object.keys(patch).length ? patch : null;
+}
+
+function setSynced(state) {
+  const copy = JSON.stringify(state); // a copy, so editing live categories can't alter it
+  synced = JSON.parse(copy);
+  localStorage.setItem('chase_synced', copy);
+}
+
+// Sends unsent changes; returns false if any remain (they are retried on the next sync)
+async function pushState() {
+  if (!synced || pushing) return false;
+  pushing = true;
+  try {
+    let patch;
+    while ((patch = unsentChanges())) {
+      const body = JSON.stringify(patch);
+      const res = await fetch('/api/state', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+      });
+      if (!res.ok) return false;
+      const sent = JSON.parse(body); // snapshot: the live objects may have changed since
+      const assignments = { ...synced.assignments, ...sent.assignments };
+      Object.keys(assignments).forEach(id => { if (!assignments[id]) delete assignments[id]; });
+      setSynced({ categories: sent.categories || synced.categories, assignments });
+    }
+    return true;
+  } catch (_) {
+    return false;
+  } finally {
+    pushing = false;
+  }
+}
+
+async function pullState() {
+  if (synced && !(await pushState())) return;
+  let remote;
+  try {
+    const res = await fetch('/api/state');
+    if (!res.ok) return;
+    remote = await res.json();
+  } catch (_) {
+    return;
+  }
+
+  if (!synced) {
+    // First sync from this browser: keep what it already had and merge it in
+    const local = { categories, map: txCategoryMap };
+    setSynced(remote || { categories: [], assignments: {} });
+    if (remote) {
+      const newId = {};
+      categories = [...remote.categories];
+      local.categories.forEach(c => {
+        const match = categories.find(r => r.id === c.id || r.name === c.name);
+        const used = Object.values(local.map).includes(c.id);
+        if (match) newId[c.id] = match.id;
+        else if (used || !DEFAULT_NAMES.includes(c.name)) { categories.push(c); newId[c.id] = c.id; }
+      });
+      txCategoryMap = { ...remote.assignments };
+      Object.entries(local.map).forEach(([id, catId]) => {
+        if (!(id in txCategoryMap) && newId[catId]) txCategoryMap[id] = newId[catId];
+      });
+    }
+  } else {
+    // A change made while fetching wins; it is sent now and the next sync catches up
+    if (pushing || unsentChanges()) return;
+    if (!remote) { // the server's saved categories are gone: send ours again
+      setSynced({ categories: [], assignments: {} });
+      await pushState();
+      return;
+    }
+    if (JSON.stringify(remote) === JSON.stringify(synced)) return;
+    if (document.activeElement?.classList.contains('cat-input')) return; // mid-rename
+    const catIds = new Set(remote.categories.map(c => c.id));
+    const csvIds = new Set(transactions.filter(t => !t.fromServer).map(t => t.id));
+    const csvMap = Object.entries(txCategoryMap).filter(([id, catId]) => csvIds.has(id) && catIds.has(catId));
+    categories = remote.categories;
+    txCategoryMap = { ...Object.fromEntries(csvMap), ...remote.assignments };
+    setSynced(remote);
+  }
+
+  transactions.forEach(t => { if (t.fromServer) t.isNew = !txCategoryMap[t.id]; });
+  saveCategories();
+  saveTxMap();
+  if (document.getElementById('mainContent').classList.contains('hidden')) return;
+  renderCategoryManager();
+  renderTransactions();
+  renderCategoryBubbles();
+  renderChart();
+  updateSummary();
+}
+
+let syncing = false;
+async function syncWithServer() {
+  if (syncing) return;
+  syncing = true;
+  try {
+    await fetchPendingTransactions();
+    await pullState();
+  } finally {
+    syncing = false;
+  }
+}
+
 // ── Load & Reset ──────────────────────────────────────────────────────────────
+
+// Drops CSV rows already known from an email alert (same amount, within a day).
+// Each emailed charge matches at most one row, so repeat purchases still count.
+function withoutEmailed(csvTxs, serverTxs) {
+  const unmatched = [...serverTxs];
+  return csvTxs.filter(tx => {
+    const i = unmatched.findIndex(s =>
+      s.amount === tx.amount &&
+      Math.abs(new Date(s.date) - new Date(tx.date)) <= 36 * 60 * 60 * 1000);
+    if (i === -1) return true;
+    unmatched.splice(i, 1);
+    return false;
+  });
+}
 
 function loadTransactions(txs) {
   // Keep any server-sourced transactions already in memory
   const serverTxs = transactions.filter(t => t.fromServer);
   const serverIds = new Set(serverTxs.map(t => t.id));
-  transactions = [...serverTxs, ...txs.filter(t => !serverIds.has(t.id))];
-  // Reset map but restore saved categorizations for server transactions
-  const rawMap = localStorage.getItem('chase_tx_map');
-  const savedMap = rawMap ? JSON.parse(rawMap) : {};
+  transactions = [...serverTxs, ...withoutEmailed(txs, serverTxs)];
+  // Keep categorizations for emailed transactions; forget the previous CSV's
   txCategoryMap = Object.fromEntries(
-    Object.entries(savedMap).filter(([id]) => serverIds.has(id))
+    Object.entries(txCategoryMap).filter(([id]) => serverIds.has(id) || (synced && id in synced.assignments))
   );
   document.getElementById('mainContent').classList.remove('hidden');
   document.getElementById('dropZone').style.display = 'none';
@@ -567,19 +716,6 @@ function loadTransactions(txs) {
   renderCategoryBubbles();
   renderChart();
   updateSummary();
-}
-
-function resetApp() {
-  transactions = [];
-  txCategoryMap = {};
-  bubbles = [];
-  activeBubbleCatId = null;
-  stopBubbles();
-  localStorage.removeItem('chase_tx_map');
-  if (pieChart) { pieChart.destroy(); pieChart = null; }
-  document.getElementById('mainContent').classList.add('hidden');
-  document.getElementById('dropZone').style.display = '';
-  document.getElementById('fileInput').value = '';
 }
 
 function readFile(file) {
@@ -621,12 +757,18 @@ document.getElementById('addCatBtn').addEventListener('click', () => {
   categories.push({ id: uid(), name: 'New category', color });
   saveCategories();
   renderCategoryManager();
+  renderTransactions();
   renderCategoryBubbles();
   renderChart();
 });
 
 document.getElementById('exportBtn').addEventListener('click', exportCSV);
-document.getElementById('resetBtn').addEventListener('click', resetApp);
+// A new file replaces the previous CSV; emailed transactions stay
+document.getElementById('resetBtn').addEventListener('click', () => {
+  const input = document.getElementById('fileInput');
+  input.value = ''; // so picking the same file again still fires 'change'
+  input.click();
+});
 
 document.getElementById('browseBtn').addEventListener('click', () => {
   document.getElementById('fileInput').click();
@@ -671,6 +813,9 @@ categoryColumnsEl.addEventListener('dragover', e => {
   }
 });
 
-// Poll server for new transactions on load and every 30 seconds
-fetchPendingTransactions();
-setInterval(fetchPendingTransactions, 30_000);
+// Sync on load, every 30 seconds, and when returning to the app
+syncWithServer();
+setInterval(syncWithServer, 30_000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) syncWithServer();
+});
